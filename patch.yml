@@ -1,0 +1,62 @@
+---
+# Rolling patch for Ubuntu servers, one ring at a time.
+#   ansible-playbook patch.yml --check                 # dry run, test ring
+#   ansible-playbook patch.yml -e target=ring1_pilot   # pilot ring
+#   ansible-playbook patch.yml -e target=linux         # whole estate, one server at a time
+
+- name: Patch Ubuntu servers in rolling batches
+  hosts: "{{ target | default('ring0_test') }}"   # defaults to test, so a plain run never touches prod
+  serial: 1                    # one server at a time
+  max_fail_percentage: 0       # stop the whole rollout if any server fails
+  vars:
+    health_service: ssh        # service that must be running before and after patching
+    min_free_mb: 1024          # minimum free space on / before patching
+
+  tasks:
+    # ---------- Pre-checks ----------
+    - name: Pre-check - free space on /
+      ansible.builtin.assert:
+        that: >-
+          (ansible_mounts | selectattr('mount', 'equalto', '/') | first).size_available
+          > (min_free_mb * 1024 * 1024)
+        fail_msg: "Not enough free disk space to patch {{ inventory_hostname }}"
+
+    - name: Pre-check - gather service states
+      ansible.builtin.service_facts:
+
+    - name: Pre-check - service is running before we start
+      ansible.builtin.assert:
+        that: ansible_facts.services[health_service ~ '.service'].state == 'running'
+        fail_msg: "{{ health_service }} is not running on {{ inventory_hostname }}"
+
+    # ---------- Patch ----------
+    - name: Refresh apt cache and install all updates
+      ansible.builtin.apt:
+        update_cache: true
+        upgrade: dist
+        autoremove: true
+      register: apt_result
+
+    - name: Show what changed
+      ansible.builtin.debug:
+        msg: "{{ inventory_hostname }} updated: {{ apt_result.changed }}"
+
+    # ---------- Reboot only if needed ----------
+    - name: Check whether a reboot is required
+      ansible.builtin.stat:
+        path: /var/run/reboot-required
+      register: reboot_flag
+
+    - name: Reboot and wait for the server to come back
+      ansible.builtin.reboot:
+        reboot_timeout: 600
+      when: reboot_flag.stat.exists
+
+    # ---------- Post-checks ----------
+    - name: Post-check - gather service states
+      ansible.builtin.service_facts:
+
+    - name: Post-check - service is running after patching
+      ansible.builtin.assert:
+        that: ansible_facts.services[health_service ~ '.service'].state == 'running'
+        fail_msg: "{{ health_service }} is down after patching {{ inventory_hostname }}"
